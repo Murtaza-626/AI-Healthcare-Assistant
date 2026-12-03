@@ -25,6 +25,8 @@ export default function App() {
   const [selected, setSelected] = useState([]);
   const [transcript, setTranscript] = useState("");
   const [labRows, setLabRows] = useState([]);
+  const [labVerified, setLabVerified] = useState(false);
+  const [rawLabData, setRawLabData] = useState(null);
 
   const [patient, setPatient] = useState({ name: "", dob: "", gender: "" });
 
@@ -110,7 +112,14 @@ export default function App() {
     setMessage(null);
     try {
       const top = predictions[0];
-      const result = await generateSummary(selectedLabels(), top.disease, top.risk_percentage);
+      const result = await generateSummary(
+        selectedLabels(),
+        top.disease,
+        top.risk_percentage,
+        labResultsObject(),
+        transcript,
+        labVerified
+      );
       setSummary(result.data);
     } catch (error) {
       setMessage({ type: "error", text: errorMessage(error) });
@@ -128,6 +137,14 @@ export default function App() {
       setMessage({ type: "error", text: "Patient name and date of birth are required." });
       return;
     }
+    // Table 4.9 makes the doctor's confirmation mandatory before lab values are stored
+    if (labResultsObject() && !labVerified) {
+      setMessage({
+        type: "error",
+        text: "Please check the lab values and tick the confirmation box before saving.",
+      });
+      return;
+    }
 
     setBusy("save");
     setMessage(null);
@@ -143,6 +160,8 @@ export default function App() {
         risk_percentage: top.risk_percentage,
         urdu_audio_transcript: transcript || null,
         lab_results: labResultsObject(),
+        raw_lab_results: rawLabData,
+        lab_verified: labVerified,
         clinical_summary: summary,
       });
       setMessage({ type: "success", text: "Consultation saved." });
@@ -157,6 +176,8 @@ export default function App() {
     setSelected([]);
     setTranscript("");
     setLabRows([]);
+    setLabVerified(false);
+    setRawLabData(null);
     setPredictions([]);
     setSummary(null);
     setPatient({ name: "", dob: "", gender: "" });
@@ -255,7 +276,13 @@ export default function App() {
                 onClear={() => setSelected([])}
               />
 
-              <LabReport rows={labRows} onRowsChange={setLabRows} />
+              <LabReport
+                rows={labRows}
+                onRowsChange={setLabRows}
+                verified={labVerified}
+                onVerifiedChange={setLabVerified}
+                onRawChange={setRawLabData}
+              />
             </div>
 
             <div className="space-y-4">

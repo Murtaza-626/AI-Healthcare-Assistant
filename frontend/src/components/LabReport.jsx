@@ -29,9 +29,15 @@ function toRows(data) {
 // Section 6.6.1 and Table 4.9 require the doctor to check and correct the
 // extracted values before they are saved. An unreadable image is the
 // alternative flow, so rows can also be typed in by hand.
-export default function LabReport({ rows, onRowsChange }) {
+export default function LabReport({ rows, onRowsChange, verified, onVerifiedChange, onRawChange }) {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
+
+  // Any change to the values withdraws the doctor's confirmation
+  function setRows(next) {
+    onRowsChange(next);
+    onVerifiedChange(false);
+  }
 
   async function handleFile(event) {
     const file = event.target.files[0];
@@ -45,7 +51,9 @@ export default function LabReport({ rows, onRowsChange }) {
       if (extracted.length === 0) {
         setNotice("Nothing could be read from this image. You can type the values below.");
       }
-      onRowsChange(extracted);
+      // Keep what Gemini returned so the corrections can be compared against it
+      onRawChange(result.data || null);
+      setRows(extracted);
     } catch (error) {
       setNotice(`${errorMessage(error)} You can type the values below instead.`);
     } finally {
@@ -56,16 +64,15 @@ export default function LabReport({ rows, onRowsChange }) {
   }
 
   function updateRow(index, field, value) {
-    const next = rows.map((row, i) => (i === index ? { ...row, [field]: value } : row));
-    onRowsChange(next);
+    setRows(rows.map((row, i) => (i === index ? { ...row, [field]: value } : row)));
   }
 
   function addRow() {
-    onRowsChange([...rows, { name: "", value: "" }]);
+    setRows([...rows, { name: "", value: "" }]);
   }
 
   function removeRow(index) {
-    onRowsChange(rows.filter((row, i) => i !== index));
+    setRows(rows.filter((row, i) => i !== index));
   }
 
   return (
@@ -118,6 +125,23 @@ export default function LabReport({ rows, onRowsChange }) {
       <button onClick={addRow} className="text-sm text-slate-700 hover:text-slate-900">
         Add a value manually
       </button>
+
+      {rows.length > 0 && (
+        <label className="flex items-start gap-2 mt-4 pt-3 border-t border-slate-200 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={verified}
+            onChange={(event) => onVerifiedChange(event.target.checked)}
+            className="w-4 h-4 mt-0.5"
+          />
+          <span className="text-sm text-slate-700">
+            I have checked these values against the report.
+            <span className="block text-slate-500">
+              Required before the consultation can be saved. Editing a value clears this.
+            </span>
+          </span>
+        </label>
+      )}
     </div>
   );
 }

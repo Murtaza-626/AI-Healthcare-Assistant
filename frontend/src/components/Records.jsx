@@ -70,11 +70,16 @@ export default function Records() {
             {record.lab_results && (
               <p className="text-sm text-slate-500 mt-1">
                 Lab values: {Object.keys(record.lab_results).length} recorded
+                {record.lab_verified ? ", verified by the doctor" : ", not verified"}
               </p>
             )}
 
             {record.clinical_summary && (
               <p className="text-sm text-slate-600 mt-1">{record.clinical_summary}</p>
+            )}
+
+            {record.patient_urdu_summary && (
+              <p className="text-sm text-slate-600 mt-1 urdu">{record.patient_urdu_summary}</p>
             )}
           </div>
         ))}

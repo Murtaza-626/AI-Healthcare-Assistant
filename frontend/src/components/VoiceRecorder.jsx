@@ -8,6 +8,11 @@ import { transcribe, errorMessage } from "../api";
 // Two alternative flows from Section 4.8.1 are handled here. If the microphone
 // is denied the doctor is told to use the checkboxes instead, and if
 // transcription comes back degraded the recording is simply skipped.
+// Algorithm 5 rejects a clip that is too short or too quiet before it is sent,
+// because a speech model can invent text from background noise.
+const MIN_SECONDS = 1.5;
+const MIN_LOUDNESS = 0.012;
+
 export default function VoiceRecorder({ transcript, onTranscriptChange }) {
   const [recording, setRecording] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -15,13 +20,47 @@ export default function VoiceRecorder({ transcript, onTranscriptChange }) {
 
   const recorderRef = useRef(null);
   const chunksRef = useRef([]);
+  const startedAtRef = useRef(0);
+  const loudestRef = useRef(0);
+  const audioContextRef = useRef(null);
+
+  // Samples the microphone level while recording and keeps the loudest reading
+  function watchLoudness(stream) {
+    const context = new (window.AudioContext || window.webkitAudioContext)();
+    audioContextRef.current = context;
+
+    const analyser = context.createAnalyser();
+    analyser.fftSize = 2048;
+    context.createMediaStreamSource(stream).connect(analyser);
+
+    const samples = new Float32Array(analyser.fftSize);
+    loudestRef.current = 0;
+
+    function sample() {
+      if (context.state === "closed") return;
+      analyser.getFloatTimeDomainData(samples);
+      let peak = 0;
+      for (let i = 0; i < samples.length; i += 1) {
+        peak = Math.max(peak, Math.abs(samples[i]));
+      }
+      loudestRef.current = Math.max(loudestRef.current, peak);
+      requestAnimationFrame(sample);
+    }
+    sample();
+  }
 
   async function startRecording() {
     setNotice("");
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      // Section 5.5 asks for the browser's own noise suppression and echo
+      // cancellation, since the clinic is likely to be noisy
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { noiseSuppression: true, echoCancellation: true },
+      });
       const recorder = new MediaRecorder(stream);
       chunksRef.current = [];
+      startedAtRef.current = Date.now();
+      watchLoudness(stream);
 
       recorder.ondataavailable = (event) => {
         if (event.data.size > 0) chunksRef.current.push(event.data);
@@ -30,6 +69,22 @@ export default function VoiceRecorder({ transcript, onTranscriptChange }) {
       recorder.onstop = async () => {
         // Release the microphone as soon as recording finishes
         stream.getTracks().forEach((track) => track.stop());
+
+        const seconds = (Date.now() - startedAtRef.current) / 1000;
+        const loudest = loudestRef.current;
+        if (audioContextRef.current) {
+          audioContextRef.current.close();
+          audioContextRef.current = null;
+        }
+
+        if (seconds < MIN_SECONDS || loudest < MIN_LOUDNESS) {
+          setNotice(
+            seconds < MIN_SECONDS
+              ? "That recording was too short. Please record again and speak for a few seconds."
+              : "That recording was too quiet. Please record again, closer to the microphone."
+          );
+          return;
+        }
 
         const blob = new Blob(chunksRef.current, { type: recorder.mimeType });
         const extension = recorder.mimeType.includes("ogg") ? "ogg" : "webm";

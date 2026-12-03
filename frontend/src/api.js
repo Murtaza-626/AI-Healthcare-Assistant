@@ -36,12 +36,17 @@ export function uploadReport(file) {
   return api.post("/upload-report", form).then((res) => res.data);
 }
 
-export function generateSummary(symptomLabels, disease, risk) {
+// Lab values and the transcript shape the written reasoning only. The
+// prediction itself is made from the symptoms alone.
+export function generateSummary(symptomLabels, disease, risk, labResults, transcript, labVerified) {
   return api
     .post("/generate-summary", {
       symptoms: symptomLabels,
       predicted_disease: disease,
       risk_percentage: risk,
+      lab_results: labResults || null,
+      lab_verified: Boolean(labVerified),
+      urdu_transcript: transcript || null,
     })
     .then((res) => res.data);
 }
