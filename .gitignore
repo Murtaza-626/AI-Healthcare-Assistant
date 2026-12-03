@@ -10,6 +10,9 @@ env/
 __pycache__/
 *.pyc
 
-# ML Large artifacts / datasets (keep repositories lightweight)
+# ML datasets (keep the repository lightweight)
 *.csv
-artifacts/*.pkl  # Uncomment if model files exceed GitHub file limits
+
+# Trained artifacts ARE committed so the API runs without retraining.
+# Uncomment the line below only if the .pkl files exceed GitHub's file limit.
+# artifacts/*.pkl

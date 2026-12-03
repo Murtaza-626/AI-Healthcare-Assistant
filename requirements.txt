@@ -1,0 +1,30 @@
+# AI Healthcare Assistant - backend dependencies
+# Install with:  pip install -r requirements.txt
+
+# --- Web framework ---
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+python-multipart>=0.0.9        # required by FastAPI for file uploads (/upload-report)
+
+# --- Configuration ---
+pydantic>=2.8.0
+pydantic-settings>=2.4.0
+python-dotenv>=1.0.0
+
+# --- Database ---
+SQLAlchemy>=2.0.30
+psycopg2-binary>=2.9.9         # PostgreSQL driver
+
+# --- Cloud AI services ---
+google-generativeai>=0.8.0     # Gemini multimodal OCR
+groq>=0.11.0                   # Groq clinical reasoning and Urdu ASR
+
+# --- Machine learning ---
+numpy>=1.26.0
+pandas>=2.2.0
+scikit-learn>=1.5.0
+xgboost>=2.1.0
+joblib>=1.4.0
+
+# --- Image handling ---
+Pillow>=10.4.0
