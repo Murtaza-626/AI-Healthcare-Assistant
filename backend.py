@@ -3,8 +3,9 @@ backend.py
 FastAPI gateway for the AI Healthcare Assistant.
 
 This module is the API layer only. All domain work lives in the service layer
-of Figure 6.2 (services/predictor.py, services/ocr.py, services/reasoning.py)
-and all persistence lives in models.py / database.py.
+of Figure 6.2 (services/predictor.py, services/ocr.py, services/reasoning.py,
+services/transcription.py, services/health.py) and all persistence lives in
+models.py and database.py.
 """
 import asyncio
 import json
@@ -16,17 +17,20 @@ from datetime import date
 from typing import Any, Dict, List, Optional
 
 import uvicorn
-from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from sqlalchemy.orm import Session
 
 import models
 from config import get_cors_origins, get_settings
 from database import get_db
+from services.health import HealthService
 from services.ocr import GeminiOCRService
 from services.predictor import DiseasePredictor
 from services.reasoning import GroqReasoningService
+from services.transcription import GroqTranscriptionService
+from symptom_labels import build_symptom_list
 
 logging.basicConfig(
     level=logging.INFO,
@@ -36,27 +40,44 @@ logger = logging.getLogger("healthcare-api")
 
 ARTIFACTS_DIR = "artifacts"
 
-# Services are built during startup and read by the route handlers below.
+# Audio formats a browser MediaRecorder can produce. Some browsers label an
+# audio only recording as video/webm, so that type is allowed as well.
+ALLOWED_AUDIO_TYPES = {
+    "audio/webm": "webm",
+    "video/webm": "webm",
+    "audio/ogg": "ogg",
+    "audio/wav": "wav",
+    "audio/wave": "wav",
+    "audio/x-wav": "wav",
+    "audio/mpeg": "mp3",
+    "audio/mp3": "mp3",
+    "audio/mp4": "m4a",
+    "audio/x-m4a": "m4a",
+}
+
+# Services are built during startup and read by the route handlers below
 service_registry: Dict[str, Any] = {}
 
 
-# --------------------------------------------------------------------------- #
-# Application lifecycle
-# --------------------------------------------------------------------------- #
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Validate configuration and build the service layer once, at startup."""
     settings = get_settings()
 
-    service_registry["predictor"] = DiseasePredictor(ARTIFACTS_DIR)
+    predictor = DiseasePredictor(ARTIFACTS_DIR)
+    service_registry["predictor"] = predictor
     service_registry["ocr"] = GeminiOCRService(settings)
     service_registry["reasoning"] = GroqReasoningService(settings)
+    service_registry["transcription"] = GroqTranscriptionService(settings)
+    service_registry["health"] = HealthService(predictor)
+    service_registry["audio_max_bytes"] = int(settings.AUDIO_MAX_MB * 1024 * 1024)
 
     logger.info(
-        "Startup complete | features=%d | gemini=%s | groq=%s | timeout=%.0fs",
-        service_registry["predictor"].feature_count,
+        "Startup complete | features=%d | gemini=%s | groq=%s | whisper=%s | timeout=%.0fs",
+        predictor.feature_count,
         service_registry["ocr"].model_name,
         service_registry["reasoning"].model_name,
+        service_registry["transcription"].model_name,
         settings.CLOUD_TIMEOUT_SECONDS,
     )
     yield
@@ -67,11 +88,11 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="AI Healthcare Assistant API",
     description="Bilingual clinical triage and diagnostic support system.",
-    version="0.1.0",
+    version="0.2.0",
     lifespan=lifespan,
 )
 
-# Allows the React frontend (Phase 5) to call this API from the browser.
+# Allows the React frontend to call this API from the browser
 app.add_middleware(
     CORSMiddleware,
     allow_origins=get_cors_origins(),
@@ -109,11 +130,30 @@ def _reasoning() -> GroqReasoningService:
     return service_registry["reasoning"]
 
 
-# --------------------------------------------------------------------------- #
-# Request schemas
-# --------------------------------------------------------------------------- #
+def _transcription() -> GroqTranscriptionService:
+    return service_registry["transcription"]
+
+
+def _health() -> HealthService:
+    return service_registry["health"]
+
+
 class SymptomInput(BaseModel):
-    symptoms: List[int] = Field(..., description="Binary vector in trained feature order.")
+    """Accepts either the original binary vector or a list of symptom names."""
+
+    symptoms: Optional[List[int]] = Field(
+        default=None, description="Binary vector in trained feature order."
+    )
+    symptom_names: Optional[List[str]] = Field(
+        default=None, description="Symptom names as returned by GET /symptoms."
+    )
+    top_k: int = Field(default=3, ge=1, le=10, description="How many diseases to return.")
+
+    @model_validator(mode="after")
+    def require_one_input(self):
+        if self.symptoms is None and not self.symptom_names:
+            raise ValueError("Provide either 'symptoms' or 'symptom_names'.")
+        return self
 
 
 class SummaryRequest(BaseModel):
@@ -125,31 +165,124 @@ class SummaryRequest(BaseModel):
 class PatientRecordCreate(BaseModel):
     doctor_id: uuid.UUID
     patient_name: str
-    patient_dob: date                      # parsed from "YYYY-MM-DD"; the column is NOT NULL
+    patient_dob: date  # parsed from "YYYY-MM-DD", the column is NOT NULL
     patient_gender: Optional[str] = None
     symptoms: List[str]
     predicted_disease: str
     risk_percentage: float
+    urdu_audio_transcript: Optional[str] = None
     lab_results: Optional[Dict[str, Any]] = None
     clinical_summary: Optional[Dict[str, Any]] = None
 
 
-# --------------------------------------------------------------------------- #
-# Disease prediction - local, offline, no network call
-# --------------------------------------------------------------------------- #
+@app.get("/health")
+async def health_check(db: Session = Depends(get_db)):
+    """Readiness report that drives the offline indicator in the frontend."""
+    if not service_registry:
+        raise HTTPException(status_code=503, detail="Service is still starting.")
+    return await _health().report(db)
+
+
+@app.get("/symptoms")
+async def list_symptoms():
+    """Return all 132 symptoms in trained feature order with display labels.
+
+    The frontend builds the intake checkboxes of Section 4.8.1 from this, so
+    the symptom list and its ordering never have to be duplicated in the UI.
+    """
+    predictor = _predictor()
+    symptoms = build_symptom_list(predictor.feature_names)
+    return {
+        "count": len(symptoms),
+        "urdu_label_count": sum(1 for item in symptoms if item["has_urdu"]),
+        "symptoms": symptoms,
+    }
+
+
 @app.post("/predict")
 async def predict_disease(payload: SymptomInput):
+    """Predict the most likely diseases locally, with no network call.
+
+    Returns a ranked list for the risk bars of Section 4.8.2, and also keeps
+    the single disease and risk_percentage fields of the original response so
+    existing callers do not break.
+    """
+    predictor = _predictor()
     try:
-        return _predictor().predict(payload.symptoms)
+        if payload.symptom_names:
+            vector = predictor.vector_from_names(payload.symptom_names)
+        else:
+            vector = payload.symptoms
+
+        predictions = predictor.predict_top_k(vector, k=payload.top_k)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
+    best = predictions[0]
+    return {
+        "predictions": predictions,
+        "disease": best["disease"],
+        "risk_percentage": best["risk_percentage"],
+    }
 
-# --------------------------------------------------------------------------- #
-# Lab report OCR - Gemini
-# --------------------------------------------------------------------------- #
+
+@app.post("/transcribe")
+async def transcribe_audio(
+    file: UploadFile = File(...),
+    language: str = Form("ur"),
+):
+    """Convert a recorded clip into text using Groq Whisper.
+
+    A timeout or a provider rate limit returns HTTP 200 with status "degraded"
+    and an empty transcript rather than an error, so the frontend can quietly
+    fall back to the symptom checkboxes. This is the alternative flow for a
+    failed recording in Section 4.8.1.
+    """
+    extension = ALLOWED_AUDIO_TYPES.get(file.content_type or "")
+    if not extension:
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported audio type. Record as WebM, OGG, WAV, MP3 or M4A.",
+        )
+
+    audio_bytes = await file.read()
+    max_bytes = service_registry["audio_max_bytes"]
+
+    if not audio_bytes:
+        raise HTTPException(status_code=400, detail="The uploaded audio file is empty.")
+    if len(audio_bytes) > max_bytes:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Audio file is larger than the {max_bytes // (1024 * 1024)} MB limit.",
+        )
+
+    try:
+        transcript = await _transcription().transcribe(
+            f"recording.{extension}", audio_bytes, language
+        )
+    except asyncio.TimeoutError:
+        logger.warning("Transcription timed out, returning a degraded response.")
+        return {
+            "status": "degraded",
+            "transcript": "",
+            "language": language,
+            "detail": "Transcription timed out. Please select symptoms manually.",
+        }
+    except Exception as exc:
+        logger.exception("Groq transcription failed")
+        return {
+            "status": "degraded",
+            "transcript": "",
+            "language": language,
+            "detail": f"Transcription unavailable: {exc}",
+        }
+
+    return {"status": "success", "transcript": transcript, "language": language}
+
+
 @app.post("/upload-report")
 async def upload_report(file: UploadFile = File(...)):
+    """Extract test names and values from a lab report image using Gemini."""
     if file.content_type not in ("image/jpeg", "image/png", "image/jpg"):
         raise HTTPException(status_code=400, detail="Invalid file type. Upload a PNG or JPEG image.")
 
@@ -171,11 +304,9 @@ async def upload_report(file: UploadFile = File(...)):
     return {"status": "success", "data": extracted_data}
 
 
-# --------------------------------------------------------------------------- #
-# Bilingual clinical summary - Groq
-# --------------------------------------------------------------------------- #
 @app.post("/generate-summary")
 async def generate_summary(payload: SummaryRequest):
+    """Produce the English and Urdu clinical summaries using Groq."""
     try:
         summary = await _reasoning().generate_summary(
             payload.symptoms, payload.predicted_disease, payload.risk_percentage
@@ -189,15 +320,12 @@ async def generate_summary(payload: SummaryRequest):
     return {"status": "success", "data": summary}
 
 
-# --------------------------------------------------------------------------- #
-# Consultation persistence
-# --------------------------------------------------------------------------- #
 @app.post("/patient-records", status_code=201)
 def create_patient_record(payload: PatientRecordCreate, db: Session = Depends(get_db)):
     """Persist one consultation across the five tables of the ER diagram."""
     try:
         # A doctor row must exist to satisfy the foreign key. Real registration
-        # and login arrive in Phase 4; until then a placeholder row is seeded.
+        # and login arrive in Phase 4, until then a placeholder row is seeded.
         doctor = db.query(models.Doctor).filter(models.Doctor.id == payload.doctor_id).first()
         if not doctor:
             doctor = models.Doctor(
@@ -221,7 +349,7 @@ def create_patient_record(payload: PatientRecordCreate, db: Session = Depends(ge
         consultation = models.Consultation(
             patient_id=patient.id,
             symptoms=payload.symptoms,
-            urdu_audio_transcript=None,
+            urdu_audio_transcript=payload.urdu_audio_transcript,
             english_translation=None,
         )
         db.add(consultation)
@@ -269,9 +397,9 @@ def get_patient_records(
 ):
     """Return saved consultations for the doctor dashboard of Section 4.8.2.
 
-    Walks Consultation -> Patient and Consultation -> Prediction / LabReport.
-    The previous implementation queried a non-existent models.PatientRecord and
-    raised AttributeError on every call (Figure 7.1).
+    Walks Consultation to Patient and Consultation to Prediction and LabReport.
+    The previous implementation queried a non existent models.PatientRecord and
+    raised AttributeError on every call, see Figure 7.1.
     """
     consultations = (
         db.query(models.Consultation)
