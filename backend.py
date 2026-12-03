@@ -10,6 +10,7 @@ models.py and database.py.
 import asyncio
 import json
 import logging
+import os
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -238,7 +239,17 @@ async def transcribe_audio(
     fall back to the symptom checkboxes. This is the alternative flow for a
     failed recording in Section 4.8.1.
     """
-    extension = ALLOWED_AUDIO_TYPES.get(file.content_type or "")
+    # Browsers send the codec with the type, for example "audio/webm;codecs=opus",
+    # so only the part before the semicolon is compared.
+    content_type = (file.content_type or "").split(";")[0].strip().lower()
+    extension = ALLOWED_AUDIO_TYPES.get(content_type)
+
+    # Some browsers send no type at all, so fall back to the file name
+    if not extension:
+        suffix = os.path.splitext(file.filename or "")[1].lstrip(".").lower()
+        if suffix in set(ALLOWED_AUDIO_TYPES.values()):
+            extension = suffix
+
     if not extension:
         raise HTTPException(
             status_code=400,
