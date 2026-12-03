@@ -14,7 +14,7 @@ import os
 import time
 import uuid
 from contextlib import asynccontextmanager
-from datetime import date
+from datetime import date, datetime
 from typing import Any, Dict, List, Optional
 
 import uvicorn
@@ -55,6 +55,10 @@ ALLOWED_AUDIO_TYPES = {
     "audio/mp4": "m4a",
     "audio/x-m4a": "m4a",
 }
+
+# Smallest clip worth sending to Whisper. A second of compressed speech is
+# several kilobytes, so anything under this is a stray tap on the button.
+MIN_AUDIO_BYTES = 2048
 
 # Services are built during startup and read by the route handlers below
 service_registry: Dict[str, Any] = {}
@@ -161,6 +165,11 @@ class SummaryRequest(BaseModel):
     symptoms: List[str]
     predicted_disease: str
     risk_percentage: float
+    # Optional context. These shape the written reasoning only. The prediction
+    # itself is made from the symptom vector alone, as Section 9.4 states.
+    lab_results: Optional[Dict[str, Any]] = None
+    lab_verified: bool = False
+    urdu_transcript: Optional[str] = None
 
 
 class PatientRecordCreate(BaseModel):
@@ -172,7 +181,9 @@ class PatientRecordCreate(BaseModel):
     predicted_disease: str
     risk_percentage: float
     urdu_audio_transcript: Optional[str] = None
-    lab_results: Optional[Dict[str, Any]] = None
+    lab_results: Optional[Dict[str, Any]] = None        # values after the doctor corrected them
+    raw_lab_results: Optional[Dict[str, Any]] = None    # exactly what Gemini returned
+    lab_verified: bool = False
     clinical_summary: Optional[Dict[str, Any]] = None
 
 
@@ -261,6 +272,16 @@ async def transcribe_audio(
 
     if not audio_bytes:
         raise HTTPException(status_code=400, detail="The uploaded audio file is empty.")
+    # Algorithm 5 rejects a clip that is too short before spending a cloud call
+    # on it. The browser checks the real duration and loudness; this is the
+    # backstop for anything that reaches the API another way.
+    if len(audio_bytes) < MIN_AUDIO_BYTES:
+        return {
+            "status": "degraded",
+            "transcript": "",
+            "language": language,
+            "detail": "The recording is too short. Please record again, closer to the microphone.",
+        }
     if len(audio_bytes) > max_bytes:
         raise HTTPException(
             status_code=413,
@@ -286,6 +307,15 @@ async def transcribe_audio(
             "transcript": "",
             "language": language,
             "detail": f"Transcription unavailable: {exc}",
+        }
+
+    # Whisper returns an empty string when it finds nothing it can read as speech
+    if not transcript:
+        return {
+            "status": "degraded",
+            "transcript": "",
+            "language": language,
+            "detail": "No speech detected. Please record again, closer to the microphone.",
         }
 
     return {"status": "success", "transcript": transcript, "language": language}
@@ -320,7 +350,12 @@ async def generate_summary(payload: SummaryRequest):
     """Produce the English and Urdu clinical summaries using Groq."""
     try:
         summary = await _reasoning().generate_summary(
-            payload.symptoms, payload.predicted_disease, payload.risk_percentage
+            payload.symptoms,
+            payload.predicted_disease,
+            payload.risk_percentage,
+            lab_results=payload.lab_results,
+            transcript=payload.urdu_transcript,
+            lab_verified=payload.lab_verified,
         )
     except asyncio.TimeoutError:
         raise HTTPException(status_code=504, detail="Summary generation timed out. Please retry.")
@@ -373,15 +408,21 @@ def create_patient_record(payload: PatientRecordCreate, db: Session = Depends(ge
                 predicted_disease=payload.predicted_disease,
                 risk_percentage=payload.risk_percentage,
                 llm_clinical_summary=clinical_summary.get("doctor_english_summary"),
+                patient_urdu_summary=clinical_summary.get("patient_urdu_summary"),
             )
         )
 
         if payload.lab_results:
+            # Table 4.9 requires the doctor to confirm the values before they
+            # are stored, so the time of that confirmation is recorded too.
             db.add(
                 models.LabReport(
                     consultation_id=consultation.id,
                     report_image_url=None,
+                    raw_ocr_data=payload.raw_lab_results,
                     extracted_ocr_data=payload.lab_results,
+                    verified_by_doctor=payload.lab_verified,
+                    verified_at=datetime.utcnow() if payload.lab_verified else None,
                 )
             )
 
@@ -436,7 +477,9 @@ def get_patient_records(
                 "predicted_disease": prediction.predicted_disease if prediction else None,
                 "risk_percentage": float(prediction.risk_percentage) if prediction else None,
                 "clinical_summary": prediction.llm_clinical_summary if prediction else None,
+                "patient_urdu_summary": prediction.patient_urdu_summary if prediction else None,
                 "lab_results": lab_report.extracted_ocr_data if lab_report else None,
+                "lab_verified": lab_report.verified_by_doctor if lab_report else None,
             }
         )
 
