@@ -20,14 +20,15 @@ SYSTEM_PROMPT = (
     "learning prediction, and sometimes laboratory values and the patient's own description "
     "of their condition in Urdu. Use the laboratory values to support or question the "
     "prediction, naming any value that falls outside its normal reference range. If the "
-    "laboratory values are marked unverified, say that they still need the doctor's "
-    "confirmation. If the risk probability is low, say the prediction is weak and suggest what "
-    "else should be considered. Your output MUST be a valid JSON object with exactly two keys: "
-    "'doctor_english_summary' (a concise 2-sentence clinical reasoning for a physician) and "
-    "'patient_urdu_summary' (a simple, empathetic 2-sentence summary written in Urdu script "
-    "for the patient)."
+    "symptoms, the laboratory values and the patient's description do not agree with each "
+    "other, say so explicitly and name which of them disagrees, rather than reporting only "
+    "the prediction. If the laboratory values are marked unverified, say that they still "
+    "need the doctor's confirmation. If the risk probability is low, say the prediction is "
+    "weak and suggest what else should be considered. Your output MUST be a valid JSON "
+    "object with exactly two keys: 'doctor_english_summary' (a concise 2-sentence clinical "
+    "reasoning for a physician) and 'patient_urdu_summary' (a simple, empathetic 2-sentence "
+    "summary written in Urdu script for the patient)."
 )
-
 
 def build_prompt(symptoms, disease, risk, lab_results=None, transcript=None, lab_verified=False):
     """Assemble the user message. Lab values and transcript are optional."""
