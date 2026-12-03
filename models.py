@@ -4,7 +4,7 @@ SQLAlchemy ORM models strictly matching the FYP ER Diagram specification.
 """
 import uuid
 from datetime import datetime
-from sqlalchemy import Column, String, Date, DateTime, Numeric, Text, ForeignKey
+from sqlalchemy import Boolean, Column, String, Date, DateTime, Numeric, Text, ForeignKey
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import relationship
 
@@ -61,7 +61,13 @@ class LabReport(Base):
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     consultation_id = Column(UUID(as_uuid=True), ForeignKey("consultations.id", ondelete="CASCADE"), nullable=False)
     report_image_url = Column(String(500), nullable=True)
-    extracted_ocr_data = Column(JSONB, nullable=True)  # Data returned by Google Gemini OCR
+    raw_ocr_data = Column(JSONB, nullable=True)  # Exactly what Gemini returned, never edited
+    extracted_ocr_data = Column(JSONB, nullable=True)  # The values after the doctor corrected them
+    # Table 4.9 requires the doctor to confirm the values before they are stored.
+    # Keeping the raw extraction beside the corrected values also gives the OCR
+    # field accuracy figure that Section 7.3 needs.
+    verified_by_doctor = Column(Boolean, default=False, nullable=False)
+    verified_at = Column(DateTime, nullable=True)
     uploaded_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
     # Relationships
@@ -75,7 +81,8 @@ class Prediction(Base):
     consultation_id = Column(UUID(as_uuid=True), ForeignKey("consultations.id", ondelete="CASCADE"), nullable=False, unique=True)
     predicted_disease = Column(String(255), nullable=False)
     risk_percentage = Column(Numeric(5, 2), nullable=False)
-    llm_clinical_summary = Column(Text, nullable=True)
+    llm_clinical_summary = Column(Text, nullable=True)   # English summary for the doctor
+    patient_urdu_summary = Column(Text, nullable=True)   # Urdu summary for the patient
     generated_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
     # Relationships

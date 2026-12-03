@@ -315,6 +315,13 @@ Create an empty PostgreSQL database matching `DATABASE_URL`, then run:
 python init_db.py
 ```
 
+If the database already exists from an earlier version, add the new columns
+instead. This is safe to run more than once:
+
+```bash
+python migrate_db.py
+```
+
 **6. Start the server**
 
 ```bash
