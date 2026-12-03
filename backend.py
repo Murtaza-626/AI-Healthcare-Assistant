@@ -1,271 +1,308 @@
-from pydantic import BaseModel
-from fastapi import FastAPI, File, UploadFile, HTTPException, Depends
-import os
+"""
+backend.py
+FastAPI gateway for the AI Healthcare Assistant.
+
+This module is the API layer only. All domain work lives in the service layer
+of Figure 6.2 (services/predictor.py, services/ocr.py, services/reasoning.py)
+and all persistence lives in models.py / database.py.
+"""
+import asyncio
 import json
-import joblib
-import numpy as np
+import logging
+import time
+import uuid
+from contextlib import asynccontextmanager
+from datetime import date
+from typing import Any, Dict, List, Optional
+
 import uvicorn
-import io
-from PIL import Image
-from dotenv import load_dotenv
-import google.generativeai as genai
-from groq import Groq
-import models
-from database import engine, get_db 
-from typing import Optional, Dict, Any, List
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-load_dotenv()
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-if not GEMINI_API_KEY:
-    raise RuntimeError("GEMINI_API_KEY is missing.")
-genai.configure(api_key = GEMINI_API_KEY)
+import models
+from config import get_cors_origins, get_settings
+from database import get_db
+from services.ocr import GeminiOCRService
+from services.predictor import DiseasePredictor
+from services.reasoning import GroqReasoningService
 
-app = FastAPI()
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s  %(levelname)-8s %(message)s",
+)
+logger = logging.getLogger("healthcare-api")
 
-ARTIFACTS_DIR = 'artifacts'
+ARTIFACTS_DIR = "artifacts"
 
-try:
-    model_pkl = joblib.load(os.path.join(ARTIFACTS_DIR, 'disease_model.pkl'))
-    label_encoder = joblib.load(os.path.join(ARTIFACTS_DIR, 'label_encoder.pkl'))
-except FileNotFoundError:
-    raise RuntimeError("Model files not found")
+# Services are built during startup and read by the route handlers below.
+service_registry: Dict[str, Any] = {}
 
+
+# --------------------------------------------------------------------------- #
+# Application lifecycle
+# --------------------------------------------------------------------------- #
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Validate configuration and build the service layer once, at startup."""
+    settings = get_settings()
+
+    service_registry["predictor"] = DiseasePredictor(ARTIFACTS_DIR)
+    service_registry["ocr"] = GeminiOCRService(settings)
+    service_registry["reasoning"] = GroqReasoningService(settings)
+
+    logger.info(
+        "Startup complete | features=%d | gemini=%s | groq=%s | timeout=%.0fs",
+        service_registry["predictor"].feature_count,
+        service_registry["ocr"].model_name,
+        service_registry["reasoning"].model_name,
+        settings.CLOUD_TIMEOUT_SECONDS,
+    )
+    yield
+    service_registry.clear()
+    logger.info("Shutdown complete.")
+
+
+app = FastAPI(
+    title="AI Healthcare Assistant API",
+    description="Bilingual clinical triage and diagnostic support system.",
+    version="0.1.0",
+    lifespan=lifespan,
+)
+
+# Allows the React frontend (Phase 5) to call this API from the browser.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=get_cors_origins(),
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.middleware("http")
+async def log_request_latency(request: Request, call_next):
+    """Log method, path, status and duration for the metrics of Section 7.3."""
+    started = time.perf_counter()
+    response = await call_next(request)
+    elapsed_ms = (time.perf_counter() - started) * 1000
+    logger.info(
+        "%s %s -> %d (%.1f ms)",
+        request.method,
+        request.url.path,
+        response.status_code,
+        elapsed_ms,
+    )
+    return response
+
+
+def _predictor() -> DiseasePredictor:
+    return service_registry["predictor"]
+
+
+def _ocr() -> GeminiOCRService:
+    return service_registry["ocr"]
+
+
+def _reasoning() -> GroqReasoningService:
+    return service_registry["reasoning"]
+
+
+# --------------------------------------------------------------------------- #
+# Request schemas
+# --------------------------------------------------------------------------- #
 class SymptomInput(BaseModel):
-    symptoms: list[int]
-
-with open(os.path.join(ARTIFACTS_DIR, 'symptom_features.json'), 'r') as f:
-    expected_features = json.load(f)
+    symptoms: List[int] = Field(..., description="Binary vector in trained feature order.")
 
 
-# Predict Disease:
-@app.post("/predict")
-async def predict_disease(payload: SymptomInput):
-    symptoms_list = payload.symptoms
-
-    input_features = np.array([symptoms_list])
-
-    predicted_numeric_idx = model_pkl.predict(input_features)
-    predict_disease = label_encoder.inverse_transform(predicted_numeric_idx)[0]
-
-    probabilities = model_pkl.predict_proba(input_features)[0]
-    risk_percentage = max(probabilities) * 100
-
-    return {
-        "disease": str(predict_disease),
-        "risk_percentage": float(round(risk_percentage, 2))
-    }
-
-
-
-# OCR Part:
-@app.post("/upload-report")
-async def upload_report(file: UploadFile = File(...)):
-    if file.content_type not in ["image/jpeg", "image/png", "image/jpg"]:
-        raise HTTPException(status_code=400, detail="Invalid file type")
-
-    try:
-        image_data = await file.read()
-        image = Image.open(io.BytesIO(image_data))
-
-        model = genai.GenerativeModel('gemini-3.8-flash')
-        prompt = "Extract the medical test names and numerical values from this lab report image and return them in JSON format."
-
-        # Calling the API:
-        response = model.generate_content([prompt, image])
-        clean_text = response.text.strip()
-
-        if clean_text.startswith("```json"):
-            clean_text = clean_text.removeprefix("```json").removesuffix("```").strip()
-
-        extracted_data = json.loads(clean_text)
-
-        return {
-            "status": "success",
-            "data": extracted_data
-        }
-    except json.JSONDecodeError:
-        raise HTTPException(status_code=422, detail="Failed to parse lab report. Ensure the image is clear and well-lit.")
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"OCR processing failed: {str(e)}")
-
-
-# Generating Summary:
-
-GROQ_API_KEY = os.getenv("GROQ_API_KEY")
-if not GROQ_API_KEY:
-    raise RuntimeError("GROQ_API_KEY is missing. Check your .env file.")
-
-# Initializing the synchronous Groq client
-groq_client = Groq(api_key=GROQ_API_KEY)
-
-# Defining the Input Schema
 class SummaryRequest(BaseModel):
-    symptoms: list[str]
+    symptoms: List[str]
     predicted_disease: str
     risk_percentage: float
 
+
 class PatientRecordCreate(BaseModel):
-    doctor_id: str  # Add this so you know which doctor this patient belongs to
+    doctor_id: uuid.UUID
     patient_name: str
-    patient_age: Optional[int] = None
+    patient_dob: date                      # parsed from "YYYY-MM-DD"; the column is NOT NULL
     patient_gender: Optional[str] = None
-    patient_dob: Optional[str] = None
     symptoms: List[str]
     predicted_disease: str
     risk_percentage: float
     lab_results: Optional[Dict[str, Any]] = None
     clinical_summary: Optional[Dict[str, Any]] = None
 
-# NEW ROUTE (PHASE 2, PART 4) 
+
+# --------------------------------------------------------------------------- #
+# Disease prediction - local, offline, no network call
+# --------------------------------------------------------------------------- #
+@app.post("/predict")
+async def predict_disease(payload: SymptomInput):
+    try:
+        return _predictor().predict(payload.symptoms)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+# --------------------------------------------------------------------------- #
+# Lab report OCR - Gemini
+# --------------------------------------------------------------------------- #
+@app.post("/upload-report")
+async def upload_report(file: UploadFile = File(...)):
+    if file.content_type not in ("image/jpeg", "image/png", "image/jpg"):
+        raise HTTPException(status_code=400, detail="Invalid file type. Upload a PNG or JPEG image.")
+
+    image_bytes = await file.read()
+
+    try:
+        extracted_data = await _ocr().extract(image_bytes)
+    except asyncio.TimeoutError:
+        raise HTTPException(status_code=504, detail="Lab report extraction timed out. Please retry.")
+    except json.JSONDecodeError:
+        raise HTTPException(
+            status_code=422,
+            detail="Failed to parse lab report. Ensure the image is clear and well-lit.",
+        )
+    except Exception as exc:
+        logger.exception("Gemini OCR failed")
+        raise HTTPException(status_code=502, detail=f"OCR processing failed: {exc}")
+
+    return {"status": "success", "data": extracted_data}
+
+
+# --------------------------------------------------------------------------- #
+# Bilingual clinical summary - Groq
+# --------------------------------------------------------------------------- #
 @app.post("/generate-summary")
 async def generate_summary(payload: SummaryRequest):
-
     try:
-        # 1. Constructing the System Prompt
-        # We explicitly command the model to return JSON to prevent parsing errors on the frontend.
-        system_prompt = (
-            "You are an expert clinical AI assistant. You receive patient symptoms and an ML model prediction. "
-            "Your output MUST be a valid JSON object with exactly two keys: "
-            "'doctor_english_summary' (a concise 2-sentence clinical reasoning for a physician) and "
-            "'patient_urdu_summary' (a simple, empathetic 2-sentence summary written in Urdu script for the patient)."
+        summary = await _reasoning().generate_summary(
+            payload.symptoms, payload.predicted_disease, payload.risk_percentage
         )
-        
-        # 2. Construct the User Prompt with dynamic variables
-        user_prompt = (
-            f"Symptoms: {', '.join(payload.symptoms)}\n"
-            f"Predicted Disease: {payload.predicted_disease}\n"
-            f"Risk Probability: {payload.risk_percentage}%"
-        )
+    except asyncio.TimeoutError:
+        raise HTTPException(status_code=504, detail="Summary generation timed out. Please retry.")
+    except Exception as exc:
+        logger.exception("Groq summary generation failed")
+        raise HTTPException(status_code=502, detail=f"LLM summary generation failed: {exc}")
 
-        # 3. Call the gpt-oss-120b Instant model via Groq API
-        chat_completion = groq_client.chat.completions.create(
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt}
-            ],
-            model="openai/gpt-oss-120b",
-            response_format={"type": "json_object"}, # Forces guaranteed JSON output
-            temperature=0.3, # Low temperature for factual, non-creative clinical outputs
-        )
-
-        # 4. Parse the generated text back into a Python dictionary
-        response_content = json.loads(chat_completion.choices[0].message.content)
-        
-        return {"status": "success", "data": response_content}
-
-    except Exception as e:
-        # Edge Case: Groq API timeout, rate limits, or network failures
-        raise HTTPException(status_code=500, detail=f"LLM summary generation failed: {str(e)}")
+    return {"status": "success", "data": summary}
 
 
-# 7. Route: Patient Record Database Persistence (Phase 2, Step 5)
-# @app.post("/patient-records", status_code=201)
-# def create_patient_record(record: PatientRecordCreate, db: Session = Depends(get_db)):
-#     """
-#     Saves a comprehensive consultation record including symptoms, ML prediction,
-#     OCR laboratory metrics, and LLM clinical summaries to PostgreSQL.
-#     """
-#     try:
-#         db_record = models.Patient(
-#             doctor_id=record.doctor_id,        # Added: model requires a doctor_id linked to it
-#             name=record.patient_name,          # Matches 'name' column
-#             date_of_birth= record.patient_dob,      # Matches 'date_of_birth' column
-#             gender=record.patient_gender      # Matches 'gender' column
-#         )
-#         db.add(db_record)
-#         db.commit()
-#         db.refresh(db_record)
-#         return {"status": "success", "record_id": db_record.id, "created_at": db_record.created_at}
-#     except Exception as e:
-#         db.rollback()
-#         raise HTTPException(status_code=500, detail=f"Database insertion failed: {str(e)}")
-
-
-
+# --------------------------------------------------------------------------- #
+# Consultation persistence
+# --------------------------------------------------------------------------- #
 @app.post("/patient-records", status_code=201)
 def create_patient_record(payload: PatientRecordCreate, db: Session = Depends(get_db)):
-    """
-    Persists patient demographics linked to doctor_id, records the consultation,
-    and saves associated predictions and OCR lab outputs per the ER diagram.
-    """
+    """Persist one consultation across the five tables of the ER diagram."""
     try:
-        # Step A: Verify doctor exists to satisfy foreign key constraint
-        doctor_exists = db.query(models.Doctor).filter(models.Doctor.id == payload.doctor_id).first()
-        if not doctor_exists:
-            # Seed default doctor if testing in local development
-            doctor_exists = models.Doctor(
+        # A doctor row must exist to satisfy the foreign key. Real registration
+        # and login arrive in Phase 4; until then a placeholder row is seeded.
+        doctor = db.query(models.Doctor).filter(models.Doctor.id == payload.doctor_id).first()
+        if not doctor:
+            doctor = models.Doctor(
                 id=payload.doctor_id,
                 name="Dr. Default Clinician",
                 email=f"doctor_{str(payload.doctor_id)[:8]}@hospital.org",
-                password_hash="argon2_hashed_placeholder"
+                password_hash="argon2_hashed_placeholder",
             )
-            db.add(doctor_exists)
+            db.add(doctor)
             db.flush()
 
-        # Step B: Create Patient entity linked to doctor_id
-        new_patient = models.Patient(
+        patient = models.Patient(
             doctor_id=payload.doctor_id,
             name=payload.patient_name,
-            date_of_birth=payload.patient_dob,  # Guaranteed valid date object
-            gender=payload.patient_gender
+            date_of_birth=payload.patient_dob,
+            gender=payload.patient_gender,
         )
-        db.add(new_patient)
+        db.add(patient)
         db.flush()
 
-        # Step C: Create Consultation entity
-        new_consultation = models.Consultation(
-            patient_id=new_patient.id,
+        consultation = models.Consultation(
+            patient_id=patient.id,
             symptoms=payload.symptoms,
             urdu_audio_transcript=None,
-            english_translation=None
+            english_translation=None,
         )
-        db.add(new_consultation)
+        db.add(consultation)
         db.flush()
 
-        # Step D: Create Prediction entity
-        llm_text = None
-        if payload.clinical_summary:
-            llm_text = payload.clinical_summary.get("doctor_english_summary")
-
-        new_prediction = models.Prediction(
-            consultation_id=new_consultation.id,
-            predicted_disease=payload.predicted_disease,
-            risk_percentage=payload.risk_percentage,
-            llm_clinical_summary=llm_text
-        )
-        db.add(new_prediction)
-
-        # Step E: Create LabReport entity if OCR data exists
-        if payload.lab_results:
-            new_lab_report = models.LabReport(
-                consultation_id=new_consultation.id,
-                report_image_url=None,
-                extracted_ocr_data=payload.lab_results
+        clinical_summary = payload.clinical_summary or {}
+        db.add(
+            models.Prediction(
+                consultation_id=consultation.id,
+                predicted_disease=payload.predicted_disease,
+                risk_percentage=payload.risk_percentage,
+                llm_clinical_summary=clinical_summary.get("doctor_english_summary"),
             )
-            db.add(new_lab_report)
+        )
+
+        if payload.lab_results:
+            db.add(
+                models.LabReport(
+                    consultation_id=consultation.id,
+                    report_image_url=None,
+                    extracted_ocr_data=payload.lab_results,
+                )
+            )
 
         db.commit()
 
         return {
             "status": "success",
             "doctor_id": str(payload.doctor_id),
-            "patient_id": str(new_patient.id),
-            "consultation_id": str(new_consultation.id)
+            "patient_id": str(patient.id),
+            "consultation_id": str(consultation.id),
         }
 
-    except Exception as e:
+    except Exception as exc:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Database insertion failed: {str(e)}")
+        logger.exception("Database insertion failed")
+        raise HTTPException(status_code=500, detail=f"Database insertion failed: {exc}")
 
 
 @app.get("/patient-records")
-def get_patient_records(skip: int = 0, limit: int = 20, db: Session = Depends(get_db)):
-    
-    # Fetches consultation history to populate the Doctor Consultation Dashboard in Phase 3.
-    
-    records = db.query(models.PatientRecord).order_by(models.PatientRecord.created_at.desc()).offset(skip).limit(limit).all()
+def get_patient_records(
+    skip: int = Query(0, ge=0),
+    limit: int = Query(20, ge=1, le=100),
+    db: Session = Depends(get_db),
+):
+    """Return saved consultations for the doctor dashboard of Section 4.8.2.
+
+    Walks Consultation -> Patient and Consultation -> Prediction / LabReport.
+    The previous implementation queried a non-existent models.PatientRecord and
+    raised AttributeError on every call (Figure 7.1).
+    """
+    consultations = (
+        db.query(models.Consultation)
+        .order_by(models.Consultation.created_at.desc())
+        .offset(skip)
+        .limit(limit)
+        .all()
+    )
+
+    records = []
+    for consultation in consultations:
+        prediction = consultation.prediction
+        lab_report = consultation.lab_reports[0] if consultation.lab_reports else None
+
+        records.append(
+            {
+                "consultation_id": str(consultation.id),
+                "created_at": consultation.created_at,
+                "patient_name": consultation.patient.name,
+                "patient_gender": consultation.patient.gender,
+                "symptoms": consultation.symptoms,
+                "urdu_audio_transcript": consultation.urdu_audio_transcript,
+                "predicted_disease": prediction.predicted_disease if prediction else None,
+                "risk_percentage": float(prediction.risk_percentage) if prediction else None,
+                "clinical_summary": prediction.llm_clinical_summary if prediction else None,
+                "lab_results": lab_report.extracted_ocr_data if lab_report else None,
+            }
+        )
+
     return {"status": "success", "count": len(records), "data": records}
-        
+
+
 if __name__ == "__main__":
     uvicorn.run("backend:app", host="127.0.0.1", port=8000, reload=True)

@@ -48,30 +48,47 @@ AI-Healthcare-Assistant/
 │   ├── disease_model.pkl
 │   ├── label_encoder.pkl
 │   └── symptom_features.json
+├── services/
+│   ├── __init__.py
+│   ├── predictor.py
+│   ├── ocr.py
+│   └── reasoning.py
 ├── backend.py
+├── config.py
 ├── database.py
 ├── init_db.py
 ├── model_training.py
 ├── model_training.ipynb
 ├── models.py
 ├── report.py
-├── sample_lab_report.png
+├── prototype.py
+├── requirements.txt
+├── .env.example
 ├── .gitignore
 └── README.md
 ```
 
 ### Main Files
 
-| File                   | Description                                          |
-| ---------------------- | ---------------------------------------------------- |
-| `backend.py`           | FastAPI application and API endpoints                |
-| `database.py`          | Database connection and session management           |
-| `models.py`            | SQLAlchemy database models                           |
-| `init_db.py`           | Database table initialization                        |
-| `model_training.py`    | Trains and saves the disease prediction model        |
-| `model_training.ipynb` | Notebook for model training                          |
-| `report.py`            | Generates a sample laboratory report                 |
-| `artifacts/`           | Stores trained model files and symptom configuration |
+| File                     | Description                                              |
+| ------------------------ | -------------------------------------------------------- |
+| `backend.py`             | FastAPI application and API endpoints (API layer only)   |
+| `config.py`              | Settings loaded and validated from environment variables |
+| `services/predictor.py`  | `DiseasePredictor` — offline, in-process ML inference     |
+| `services/ocr.py`        | `GeminiOCRService` — lab report extraction facade         |
+| `services/reasoning.py`  | `GroqReasoningService` — bilingual clinical summaries     |
+| `database.py`            | Database connection and session management               |
+| `models.py`              | SQLAlchemy database models                               |
+| `init_db.py`             | Database table initialization                            |
+| `model_training.py`      | Trains and saves the disease prediction model            |
+| `model_training.ipynb`   | Notebook for model training                              |
+| `report.py`              | Generates a sample laboratory report                     |
+| `artifacts/`             | Stores trained model files and symptom configuration     |
+
+The cloud services are wrapped behind an asynchronous facade: both the Gemini
+and Groq SDKs are synchronous, so every external call is dispatched to a worker
+thread with a timeout. This keeps the event loop free and lets local disease
+prediction keep working while the cloud services are slow or unreachable.
 
 ## API Endpoints
 
@@ -167,22 +184,58 @@ GET /patient-records?skip=0&limit=20
 
 ## Setup and Usage
 
-1. Clone the repository.
-2. Create and activate a Python virtual environment.
-3. Install the required dependencies.
-4. Configure PostgreSQL and the required environment variables.
-5. Initialize the database tables.
-6. Start the FastAPI server.
+**1. Clone the repository**
 
-Run the application:
+```bash
+git clone https://github.com/Murtaza-626/AI-Healthcare-Assistant.git
+cd AI-Healthcare-Assistant
+```
+
+**2. Create and activate a virtual environment**
+
+```bash
+python -m venv venv
+venv\Scripts\activate        # Windows
+source venv/bin/activate     # macOS / Linux
+```
+
+**3. Install the dependencies**
+
+```bash
+pip install -r requirements.txt
+```
+
+**4. Configure the environment**
+
+Copy `.env.example` to `.env` and fill in your own values:
+
+```bash
+copy .env.example .env       # Windows
+cp .env.example .env         # macOS / Linux
+```
+
+`DATABASE_URL`, `GEMINI_API_KEY` and `GROQ_API_KEY` are required. The server
+refuses to start with a clear message if any of them is missing.
+
+**5. Create the database tables**
+
+Create an empty PostgreSQL database matching `DATABASE_URL`, then run:
+
+```bash
+python init_db.py
+```
+
+**6. Start the server**
 
 ```bash
 python backend.py
 ```
 
-Open the interactive API documentation at:
+Open the interactive API documentation at `http://127.0.0.1:8000/docs`.
 
-`http://127.0.0.1:8000/docs`
+> Retraining the model is optional — the trained artifacts are committed. To
+> retrain, place `Training.csv` and `Testing.csv` in the project root and run
+> `python model_training.py`. The CSV files are excluded by `.gitignore`.
 
 ## Disclaimer
 
