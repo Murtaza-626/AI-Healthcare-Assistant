@@ -1,0 +1,7 @@
+@import "tailwindcss";
+
+/* Urdu text reads right to left and needs a little more line height */
+.urdu {
+  direction: rtl;
+  line-height: 2;
+}

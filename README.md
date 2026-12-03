@@ -323,6 +323,24 @@ python backend.py
 
 Open the interactive API documentation at `http://127.0.0.1:8000/docs`.
 
+**7. Start the frontend**
+
+Leave the backend running and open a second terminal:
+
+```bash
+cd frontend
+npm install
+npm run dev
+```
+
+Open `http://localhost:5173`. The frontend needs Node.js 18 or newer. It talks
+to `http://127.0.0.1:8000` by default; copy `frontend/.env.example` to
+`frontend/.env` only if you need to change that address.
+
+Voice recording needs microphone permission, which the browser asks for the
+first time you press Start recording. Browsers only allow the microphone on
+`localhost` or over HTTPS, so use `localhost` rather than a LAN address.
+
 > Retraining the model is optional — the trained artifacts are committed. To
 > retrain, place `Training.csv` and `Testing.csv` in the project root and run
 > `python model_training.py`. The CSV files are excluded by `.gitignore`.
