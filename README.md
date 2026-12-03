@@ -8,9 +8,16 @@ An AI-powered healthcare application that predicts possible diseases from patien
 
 ### 1. Disease Prediction
 
-* Predicts possible diseases based on patient symptoms.
-* Returns a prediction percentage.
-* Uses a trained XGBoost classification model.
+* Predicts the three most likely diseases based on patient symptoms.
+* Returns a risk percentage for each one.
+* Uses a trained XGBoost classification model that runs locally, so triage
+  keeps working without an internet connection.
+
+### 1b. Urdu Voice Input
+
+* Accepts an audio clip recorded in the browser.
+* Uses Groq Whisper to transcribe spoken Urdu into editable text.
+* Falls back to manual symptom selection if transcription is unavailable.
 
 ### 2. Laboratory Report Analysis
 
@@ -52,9 +59,12 @@ AI-Healthcare-Assistant/
 │   ├── __init__.py
 │   ├── predictor.py
 │   ├── ocr.py
-│   └── reasoning.py
+│   ├── reasoning.py
+│   ├── transcription.py
+│   └── health.py
 ├── backend.py
 ├── config.py
+├── symptom_labels.py
 ├── database.py
 ├── init_db.py
 ├── model_training.py
@@ -77,6 +87,9 @@ AI-Healthcare-Assistant/
 | `services/predictor.py`  | `DiseasePredictor` — offline, in-process ML inference     |
 | `services/ocr.py`        | `GeminiOCRService` — lab report extraction facade         |
 | `services/reasoning.py`  | `GroqReasoningService` — bilingual clinical summaries     |
+| `services/transcription.py` | `GroqTranscriptionService` — Urdu speech to text      |
+| `services/health.py`     | `HealthService` — readiness behind the offline indicator  |
+| `symptom_labels.py`      | English and Urdu display labels for the 132 symptoms     |
 | `database.py`            | Database connection and session management               |
 | `models.py`              | SQLAlchemy database models                               |
 | `init_db.py`             | Database table initialization                            |
@@ -92,17 +105,41 @@ prediction keep working while the cloud services are slow or unreachable.
 
 ## API Endpoints
 
-### 1. Predict a Disease
+### 1. List Symptoms
+
+**`GET /symptoms`**
+
+Returns all 132 symptoms in trained feature order, with English and Urdu
+labels. The frontend builds the intake checkboxes from this, so the symptom
+list is never duplicated in the UI. Symptoms without an Urdu term fall back to
+their English label.
+
+Example response:
+
+```json
+{
+  "count": 132,
+  "urdu_label_count": 99,
+  "symptoms": [
+    { "index": 0, "name": "itching", "label_en": "Itching", "label_ur": "خارش", "has_urdu": true }
+  ]
+}
+```
+
+### 2. Predict a Disease
 
 **`POST /predict`**
 
-Predicts a possible disease from symptom values.
+Predicts the most likely diseases from symptoms. Accepts either a list of
+symptom names, which is what the frontend sends, or the original binary vector.
+Both forms give identical results.
 
 Example request:
 
 ```json
 {
-  "symptoms": [1, 0, 1, 0, 1]
+  "symptom_names": ["high_fever", "chills", "vomiting", "nausea"],
+  "top_k": 3
 }
 ```
 
@@ -110,12 +147,65 @@ Example response:
 
 ```json
 {
-  "disease": "Example Disease",
-  "risk_percentage": 87.45
+  "predictions": [
+    { "disease": "Typhoid", "risk_percentage": 97.18 },
+    { "disease": "Gastroenteritis", "risk_percentage": 0.38 },
+    { "disease": "Allergy", "risk_percentage": 0.31 }
+  ],
+  "disease": "Typhoid",
+  "risk_percentage": 97.18
 }
 ```
 
-### 2. Upload a Laboratory Report
+The `disease` and `risk_percentage` fields repeat the top result so that
+earlier callers keep working.
+
+### 3. Transcribe Urdu Audio
+
+**`POST /transcribe`**
+
+Converts a recorded clip into text using Groq Whisper. Send the audio as
+multipart form data, optionally with a `language` field that defaults to `ur`.
+Accepts WebM, OGG, WAV, MP3 and M4A up to `AUDIO_MAX_MB`.
+
+If the provider times out or is unreachable the endpoint still answers with
+HTTP 200 and `"status": "degraded"` plus an empty transcript, so the doctor can
+fall back to the symptom checkboxes instead of being blocked.
+
+Example response:
+
+```json
+{
+  "status": "success",
+  "transcript": "مجھے تیز بخار اور سر درد ہے",
+  "language": "ur"
+}
+```
+
+### 4. Health Check
+
+**`GET /health`**
+
+Reports whether the database, the local model and the two cloud services are
+reachable. The frontend polls this to decide whether to show the offline
+banner. Disease prediction keeps working while `model` is true, even when both
+cloud services are down.
+
+Example response:
+
+```json
+{
+  "status": "ok",
+  "model": true,
+  "database": true,
+  "gemini": true,
+  "groq": true,
+  "offline_mode": false,
+  "features": 132
+}
+```
+
+### 5. Upload a Laboratory Report
 
 **`POST /upload-report`**
 
@@ -135,7 +225,7 @@ Example response:
 }
 ```
 
-### 3. Generate Clinical Summaries
+### 6. Generate Clinical Summaries
 
 **`POST /generate-summary`**
 
@@ -151,13 +241,13 @@ Example request:
 }
 ```
 
-### 4. Create a Patient Record
+### 7. Create a Patient Record
 
 **`POST /patient-records`**
 
 Saves patient information, symptoms, consultation details, predictions, laboratory results, and clinical summaries.
 
-### 5. Retrieve Patient Records
+### 8. Retrieve Patient Records
 
 **`GET /patient-records`**
 
