@@ -78,10 +78,16 @@ export default function App() {
     });
   }
 
+  // The reference range is kept with the value so the clinical summary can say
+  // which results fall outside their normal range
   function labResultsObject() {
     const result = {};
     labRows.forEach((row) => {
-      if (row.name.trim()) result[row.name.trim()] = row.value;
+      if (!row.name.trim()) return;
+      const reference = (row.reference || "").trim();
+      result[row.name.trim()] = reference
+        ? `${row.value} (reference ${reference})`
+        : row.value;
     });
     return Object.keys(result).length > 0 ? result : null;
   }
