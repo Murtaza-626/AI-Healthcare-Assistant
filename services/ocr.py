@@ -19,6 +19,42 @@ EXTRACTION_PROMPT = (
     "ranges from this laboratory report image. Respond with a single JSON object only."
 )
 
+# Longest edge, in pixels, of the image actually sent to Gemini. A phone photo
+# of a report can be several thousand pixels wide, and uploading all of it is
+# usually the slowest part of the call. Text in a lab report stays easy to read
+# at this size, so shrinking costs no accuracy and saves a lot of time.
+MAX_IMAGE_EDGE = 1600
+
+# JPEG quality used when the shrunk image is re-encoded
+JPEG_QUALITY = 85
+
+
+def prepare_image(image_bytes: bytes) -> bytes:
+    """Shrink an oversized report image before it is sent to Gemini.
+
+    Returns the original bytes unchanged if the image is already small enough
+    or cannot be opened, so a failure here never blocks the upload.
+    """
+    try:
+        image = Image.open(io.BytesIO(image_bytes))
+
+        if max(image.size) <= MAX_IMAGE_EDGE:
+            return image_bytes
+
+        scale = MAX_IMAGE_EDGE / max(image.size)
+        new_size = (max(1, int(image.width * scale)), max(1, int(image.height * scale)))
+        image = image.resize(new_size, Image.LANCZOS)
+
+        # JPEG has no alpha channel, so flatten anything that carries one
+        if image.mode not in ("RGB", "L"):
+            image = image.convert("RGB")
+
+        buffer = io.BytesIO()
+        image.save(buffer, format="JPEG", quality=JPEG_QUALITY)
+        return buffer.getvalue()
+    except Exception:
+        return image_bytes
+
 
 def _strip_code_fence(text: str) -> str:
     """Remove a ```json ... ``` wrapper if the model added one."""
@@ -40,7 +76,7 @@ class GeminiOCRService:
 
     def _extract_sync(self, image_bytes: bytes) -> str:
         """Blocking Gemini call. Always run through asyncio.to_thread."""
-        image = Image.open(io.BytesIO(image_bytes))
+        image = Image.open(io.BytesIO(prepare_image(image_bytes)))
         response = self._model.generate_content([EXTRACTION_PROMPT, image])
         return response.text
 
